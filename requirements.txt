@@ -1,0 +1,6 @@
+google-genai
+google-cloud-texttospeech>=2.29.0
+python-dotenv
+requests
+tqdm
+Pillow

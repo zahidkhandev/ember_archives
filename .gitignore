@@ -1,0 +1,10 @@
+output
+.env
+.venv
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+overlays
+reference
+creds

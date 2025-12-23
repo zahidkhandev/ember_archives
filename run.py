@@ -1,0 +1,386 @@
+#!/usr/bin/env python3
+"""
+EMBER ARCHIVES - Automated Video Generator
+
+Usage:
+  1. Edit .env (TOPIC, API keys, voice, models)
+  2. (Optional) Paste reference transcript in reference/transcript.txt
+  3. Run: python run.py
+  4. Follow CapCut instructions in output/
+
+Skip Options:
+  --skip-script    : Skip script generation (use existing script.txt)
+  --skip-images    : Skip image generation (use existing images/)
+  --skip-audio     : Skip audio generation (use existing audio/)
+  --only-audio     : Generate only audio (skip script and images)
+  --only-images    : Generate only images (skip script and audio)
+"""
+
+import shutil
+import sys
+import time
+from typing import List, Optional
+import re
+
+from config import settings
+from utils.gemini_client import GeminiClient
+from utils.image_generator import ImageGenerator
+from utils.speech_client import SpeechClient
+
+
+def print_banner() -> None:
+    print("=" * 72)
+    print("EMBER ARCHIVES - Automated History Sleep Video Generator")
+    print("=" * 72)
+
+
+def parse_args() -> dict:
+    """Parse command line arguments."""
+    args = {
+        "skip_script": "--skip-script" in sys.argv,
+        "skip_images": "--skip-images" in sys.argv,
+        "skip_audio": "--skip-audio" in sys.argv,
+        "only_audio": "--only-audio" in sys.argv,
+        "only_images": "--only-images" in sys.argv,
+    }
+    
+    # Handle only-* flags
+    if args["only_audio"]:
+        args["skip_script"] = True
+        args["skip_images"] = True
+        args["skip_audio"] = False
+    
+    if args["only_images"]:
+        args["skip_script"] = True
+        args["skip_images"] = False
+        args["skip_audio"] = True
+    
+    return args
+
+
+def clean_output_folder(skip_script: bool = False, skip_images: bool = False, skip_audio: bool = False) -> None:
+    """Clear previous generation files safely, respecting skip flags."""
+    if not settings.OUTPUT_DIR.exists():
+        settings.OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    
+    # Only clean what we're regenerating
+    if not skip_script and settings.SCRIPT_FILE.exists():
+        settings.SCRIPT_FILE.unlink()
+        print("  Cleaned previous script")
+    
+    if not skip_images and settings.IMAGES_DIR.exists():
+        shutil.rmtree(settings.IMAGES_DIR)
+        print("  Cleaned previous images")
+    
+    if not skip_audio and settings.AUDIO_DIR.exists():
+        shutil.rmtree(settings.AUDIO_DIR)
+        print("  Cleaned previous audio")
+    
+    # Ensure directories exist
+    settings.IMAGES_DIR.mkdir(parents=True, exist_ok=True)
+    settings.AUDIO_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def load_reference_text() -> Optional[str]:
+    if settings.USE_REFERENCE and settings.REFERENCE_TRANSCRIPT.exists():
+        return settings.REFERENCE_TRANSCRIPT.read_text(encoding="utf-8")
+    if settings.USE_REFERENCE:
+        print(
+            "Reference transcript requested but not found at "
+            f"{settings.REFERENCE_TRANSCRIPT}; continuing without it."
+        )
+    return None
+
+
+def step1_generate_script(skip: bool = False) -> str:
+    """Generate script using Gemini text model."""
+    if skip:
+        print("\n" + "=" * 70)
+        print("STEP 1/4: Loading Existing Script")
+        print("=" * 70)
+        
+        if not settings.SCRIPT_FILE.exists():
+            raise RuntimeError(f"Script file not found: {settings.SCRIPT_FILE}")
+        
+        script = settings.SCRIPT_FILE.read_text(encoding="utf-8")
+        word_count = len(script.split())
+        print(f"OK Loaded existing script ({word_count} words)")
+        return script
+    
+    print("\n" + "=" * 70)
+    print("STEP 1/4: Generating Script")
+    print("=" * 70)
+    print(f"Topic: {settings.TOPIC}")
+
+    reference = load_reference_text()
+    client = GeminiClient()
+    script = client.generate_script(settings.TOPIC, reference)
+
+    if not script.strip():
+        raise RuntimeError("Gemini returned an empty script.")
+
+    settings.SCRIPT_FILE.write_text(script, encoding="utf-8")
+
+    word_count = len(script.split())
+    estimated_mins = word_count / 150
+
+    print(f"\nOK Script generated")
+    print(f"  Words: {word_count}")
+    print(f"  Estimated duration: ~{estimated_mins:.1f} minutes")
+    print(f"  Saved: {settings.SCRIPT_FILE}")
+
+    return script
+
+
+def step2_generate_images(script: str, skip: bool = False) -> None:
+    """Generate images using Imagen."""
+    if skip:
+        print("\n" + "=" * 70)
+        print("STEP 2/4: Skipping Image Generation")
+        print("=" * 70)
+        
+        existing_images = list(settings.IMAGES_DIR.glob("*.png"))
+        print(f"OK Using {len(existing_images)} existing images")
+        return
+    
+    print("\n" + "=" * 70)
+    print("STEP 2/4: Generating Images")
+    print("=" * 70)
+
+    client = GeminiClient()
+    prompts = client.generate_image_prompts(
+        script,
+        settings.IMAGE_STYLE,
+        settings.IMAGES_COUNT,
+    )
+    if not prompts:
+        raise RuntimeError("No image prompts were generated by Gemini.")
+    print(f"OK Generated {len(prompts)} image prompts")
+
+    generator = ImageGenerator()
+    generator.generate_all(prompts, settings.IMAGES_DIR)
+    print(f"OK Images saved to: {settings.IMAGES_DIR}")
+
+
+
+def split_script_into_chunks(script: str) -> List[str]:
+    """
+    Split script into chunks that ALWAYS end on sentence boundaries.
+    Never cuts mid-sentence.
+    """
+
+    max_words = settings.WORDS_PER_AUDIO_CHUNK
+
+    # Normalize whitespace
+    text = re.sub(r"\s+", " ", script.strip())
+
+    # Sentence split (handles ., ?, !, and pauses)
+    sentences = re.split(
+        r'(?<=[.!?])\s+|\n+',  # sentence boundary
+        text
+    )
+
+    chunks: List[str] = []
+    current_chunk: List[str] = []
+    current_word_count = 0
+
+    for sentence in sentences:
+        sentence = sentence.strip()
+        if not sentence:
+            continue
+
+        sentence_word_count = len(sentence.split())
+
+        # If adding this sentence exceeds limit → close chunk
+        if (
+            current_chunk
+            and current_word_count + sentence_word_count > max_words
+        ):
+            chunks.append(" ".join(current_chunk))
+            current_chunk = []
+            current_word_count = 0
+
+        current_chunk.append(sentence)
+        current_word_count += sentence_word_count
+
+    # Add last chunk
+    if current_chunk:
+        chunks.append(" ".join(current_chunk))
+
+    return chunks
+
+def step3_generate_voice(script: str, skip: bool = False) -> None:
+    """Generate voiceover using Gemini TTS."""
+    if skip:
+        print("\n" + "=" * 70)
+        print("STEP 3/4: Skipping Audio Generation")
+        print("=" * 70)
+        
+        existing_audio = list(settings.AUDIO_DIR.glob("*.mp3")) + list(settings.AUDIO_DIR.glob("*.wav"))
+        print(f"OK Using {len(existing_audio)} existing audio files")
+        return
+    
+    print("\n" + "=" * 70)
+    print("STEP 3/4: Generating Voiceover")
+    print("=" * 70)
+
+    chunks = split_script_into_chunks(script)
+    print(
+        f"Splitting script into {len(chunks)} audio chunks "
+        f"(~{settings.WORDS_PER_AUDIO_CHUNK} words each)"
+    )
+    print("Generating voiceover with Gemini TTS...\n")
+
+    speech_client = SpeechClient()
+    successful = 0
+
+    from tqdm import tqdm
+
+    for i, chunk in enumerate(tqdm(chunks, desc="Generating voice", unit="chunk")):
+        # Use .mp3 extension for Gemini TTS
+        output_path = settings.AUDIO_DIR / f"voice_{i+1:02d}.mp3"
+        try:
+            speech_client.synthesize(chunk, output_path)
+            successful += 1
+        except Exception as exc:
+            print(f"\n! Failed chunk {i+1}: {exc}")
+        if i < len(chunks) - 1:
+            time.sleep(settings.TTS_RATE_LIMIT_SECONDS)
+
+    print(f"\nOK Generated {successful}/{len(chunks)} audio files")
+    print(f"Audio saved to: {settings.AUDIO_DIR}")
+
+
+def step4_create_instructions() -> None:
+    """Create CapCut import instructions."""
+    print("\n" + "=" * 70)
+    print("STEP 4/4: Creating CapCut Instructions")
+    print("=" * 70)
+
+    fire_overlay = settings.OVERLAYS_DIR / "fire_overlay.mp4"
+    fireplace_sound = settings.OVERLAYS_DIR / "fireplace_loop.mp3"
+
+    missing_overlays = []
+    if not fire_overlay.exists():
+        missing_overlays.append("fire_overlay.mp4")
+    if not fireplace_sound.exists():
+        missing_overlays.append("fireplace_loop.mp3")
+
+    instructions = f"""CAPCUT IMPORT INSTRUCTIONS
+========================
+
+VIDEO: {settings.TOPIC}
+
+STEP 1: CREATE PROJECT
+  - Open CapCut Desktop
+  - New Project -> 16:9 ratio
+  - Name: ember_archives_{settings.TOPIC[:20].replace(" ", "_")}
+
+STEP 2: IMPORT IMAGES ({settings.IMAGES_COUNT} files)
+  - Drag all from: {settings.IMAGES_DIR}
+  - Add to timeline in order (img_01.png -> img_{settings.IMAGES_COUNT:02d}.png)
+  - Select all clips -> Right-click -> "Set Duration" -> {settings.SECONDS_PER_IMAGE} seconds
+
+STEP 3: ADD VOICEOVER
+  - Drag all .mp3 files from: {settings.AUDIO_DIR}
+  - Order: voice_01.mp3, voice_02.mp3, etc.
+  - Trim/tuck under images if needed
+
+STEP 4: ADD FIRE OVERLAY
+  - Import: {fire_overlay}
+  - Place on overlay track (above images), stretch to full length
+  - Set overlay opacity to ~20%
+
+STEP 5: ADD FIREPLACE AMBIENT SOUND
+  - Import: {fireplace_sound}
+  - Drag to second audio track, loop to full length
+  - Set volume to about -25 dB
+
+STEP 6: ADD SMOOTH TRANSITIONS
+  - Select all image clips
+  - Right-click -> "Apply to All" -> choose "Fade" (0.5s)
+
+STEP 7: EXPORT VIDEO
+  - Click Export
+  - Resolution: 1080p (1920x1080)
+  - Frame rate: 30 fps
+  - Format: MP4, Quality: High
+  - Export location: {settings.OUTPUT_DIR}
+
+VIDEO STATS
+  - Target duration: ~{settings.VIDEO_DURATION_MINUTES} minutes
+  - Images: {settings.IMAGES_COUNT} x {settings.SECONDS_PER_IMAGE}s (~ {settings.IMAGES_COUNT * settings.SECONDS_PER_IMAGE // 60} minutes of visuals)
+"""
+
+    if missing_overlays:
+        instructions += f"""
+MISSING OVERLAY FILES (download once, reuse forever):
+  - {'; '.join(missing_overlays)}
+
+Suggested sources:
+  - Fire overlay MP4: https://www.pexels.com/search/fire%20overlay/ (rename to fire_overlay.mp4)
+  - Fireplace loop MP3: https://pixabay.com/sound-effects/search/fireplace/ (rename to fireplace_loop.mp3)
+
+Save both files to: {settings.OVERLAYS_DIR}
+"""
+
+    settings.INSTRUCTIONS_FILE.write_text(instructions, encoding="utf-8")
+    print(instructions)
+
+
+def main() -> None:
+    print_banner()
+    
+    # Parse command line arguments
+    args = parse_args()
+    
+    print(f"Generating video for: {settings.TOPIC}")
+    print(f"Output folder: {settings.OUTPUT_DIR}\n")
+    print(f"TTS engine: {settings.TTS_ENGINE} (voice: {settings.TTS_VOICE})")
+    print(f"Image provider: {settings.IMAGE_PROVIDER}\n")
+    
+    # Show skip status
+    if args["skip_script"]:
+        print("⏭️  Skipping: Script generation")
+    if args["skip_images"]:
+        print("⏭️  Skipping: Image generation")
+    if args["skip_audio"]:
+        print("⏭️  Skipping: Audio generation")
+    
+    if args["only_audio"]:
+        print("🎵 Mode: Audio Only")
+    elif args["only_images"]:
+        print("🖼️  Mode: Images Only")
+    
+    print()
+
+    try:
+        print("Cleaning previous output...")
+        clean_output_folder(
+            skip_script=args["skip_script"],
+            skip_images=args["skip_images"],
+            skip_audio=args["skip_audio"]
+        )
+
+        script = step1_generate_script(skip=args["skip_script"])
+        step2_generate_images(script, skip=args["skip_images"])
+        step3_generate_voice(script, skip=args["skip_audio"])
+        step4_create_instructions()
+
+        print("\n" + "=" * 72)
+        print("GENERATION COMPLETE!")
+        print(f"All files saved to: {settings.OUTPUT_DIR}")
+        print(f"Next steps: open {settings.INSTRUCTIONS_FILE}")
+        print("=" * 72 + "\n")
+    except KeyboardInterrupt:
+        print("\nGeneration stopped by user (Ctrl+C)")
+        sys.exit(1)
+    except Exception as exc:
+        print(f"\nError occurred: {exc}")
+        import traceback
+        traceback.print_exc()
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
